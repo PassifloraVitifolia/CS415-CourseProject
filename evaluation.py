@@ -57,9 +57,28 @@ class Evaluator:
         return np.nanmean(self.label_auc(probs, counts))
 
     def bootstrap(self, runs):
-        """mAP and within-scene AUC of every draw, averaged over the seeds; shape (2, draws)."""
-        return np.mean([[[metric(probs, counts) for counts in self.draws] for metric in (self.mean_ap, self.within_auc)]
-                        for probs in runs], axis=0)
+        """mAP and within-scene AUC of every draw, averaged over the seeds; shape (2, draws).
+
+        The same as calling mean_ap and within_auc for every draw, but computed for all draws at once.
+        """
+        results = []
+        for probs in runs:
+            precisions, aucs = [], []
+            for j in range(probs.shape[1]):
+                order = np.argsort(-probs[:, j], kind="stable")
+                counts = self.draws[:, order]
+                hits = counts * self.targets[order, j]
+                precision = np.cumsum(hits, axis=1) / np.maximum(np.cumsum(counts, axis=1), 1e-9)
+                total = hits.sum(1)
+                precisions.append(np.where(total > 0, (precision * hits).sum(1) / np.maximum(total, 1e-9), np.nan))
+            for j in self.used:
+                a, b = self.pairs[j]
+                correct = (probs[a, j] > probs[b, j]) + 0.5 * (probs[a, j] == probs[b, j])
+                weight = self.draws[:, a] * self.draws[:, b]
+                total = weight.sum(1)
+                aucs.append(np.where(total > 0, (weight @ correct) / np.maximum(total, 1e-9), np.nan))
+            results.append([100 * np.nanmean(precisions, axis=0), 100 * np.nanmean(aucs, axis=0)])
+        return np.mean(results, axis=0)
 
 
 def load_probs(name, kind="test", seeds=(0, 1, 2)):
