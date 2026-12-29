@@ -11,6 +11,7 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from scipy.optimize import linear_sum_assignment
 from sklearn.metrics import average_precision_score, f1_score
 from torchvision.models import ResNet50_Weights, resnet50
 
@@ -38,14 +39,14 @@ def set_seed(seed):
 
 # ---------------------------------------------------------------- data
 
-def load_data():
-    """Load the cached images and labels created by 01_data_preparation.ipynb."""
-    meta = pd.read_csv(PROCESSED_DIR / "metadata.csv")
-    with open(PROCESSED_DIR / "labels.json") as f:
+def load_data(folder=PROCESSED_DIR):
+    """Load the cached images and labels created by 01_data_preparation.ipynb (or prepare_ucm.py)."""
+    meta = pd.read_csv(folder / "metadata.csv")
+    with open(folder / "labels.json") as f:
         names = json.load(f)
     objects = meta[names["objects"]].to_numpy(dtype=np.float32)
     return {
-        "images": np.load(PROCESSED_DIR / "images_224.npy"),
+        "images": np.load(folder / "images_224.npy"),
         "meta": meta,
         "object_names": names["objects"],
         "scene_names": names["scenes"],
@@ -92,6 +93,33 @@ def reduce_labels(data, fraction, seed=0):
     return {**data, "split": split, "objects": objects, "has_objects": has_objects}
 
 
+def hidden_label_indices(data, reduced):
+    """Training images whose object labels were removed by reduce_labels.
+
+    Their object labels are never used for training, so they serve as a development set for choosing a method
+    without looking at the test images.
+    """
+    return np.where((data["split"] == "train") & (reduced["split"] == "extra"))[0]
+
+
+def scene_batches(train_idx, extra_idx, scenes, batch_size, group_size=4):
+    """Order of one epoch in which every batch holds small groups of labeled images from the same scene.
+
+    The first half of a batch is labeled images (groups of up to group_size images per scene), the second half is
+    scene-only images. Every labeled image appears once per epoch, as in the usual random order.
+    """
+    groups = []
+    for scene in np.unique(scenes[train_idx]):
+        members = np.random.permutation(train_idx[scenes[train_idx] == scene])
+        groups += [members[i:i + group_size] for i in range(0, len(members), group_size)]
+    labeled = np.concatenate([groups[i] for i in np.random.permutation(len(groups))])
+    half = batch_size // 2
+    batches = []
+    for start in range(0, len(labeled), half):
+        batches += [labeled[start:start + half], extra_idx[start:start + half]]
+    return np.concatenate(batches)
+
+
 def make_batch(images, idx, device, augment):
     """Convert uint8 images to a normalized float tensor. Augmentation: random 90-degree rotation and flip."""
     x = torch.from_numpy(images[idx]).to(device).permute(0, 3, 1, 2).float() / 255
@@ -109,36 +137,137 @@ def make_batch(images, idx, device, augment):
 
 # ---------------------------------------------------------------- model
 
+# Extensions of B1. The parts of the name say what is added to B1:
+#   res       scene residual: the object head learns the residual on top of the scene prior
+#   local     the object head also uses the strongest position of the feature map
+#   rank      ranking loss on pairs of images from the same scene (an image with the object above one without it)
+#   rankall   control: the same loss on pairs from all scenes
+#   group     control: only the batch order of rank, without the loss
+#   mix       mixup and label smoothing as in B0_reg
+#   scenemix  as mix, but a labeled image is only mixed with a labeled image of the same scene
+NEW_RUNS = ["B1_res", "B1_local", "B1_group", "B1_rank", "B1_rankall", "B1_mix", "B1_scenemix",
+            "B1_res_mix", "B1_res_local", "B1_res_rank", "B1_local_rank", "B1_local_mix", "B1_local_scenemix",
+            "B1_res_local_rank", "B1_res_local_group"]
+
+
+def group_scenes(table, num_groups, restarts=50):
+    """Split the scenes into groups of equal size so that scenes with similar objects are together.
+
+    k-means on the rows of P(object | scene), but every group has the same number of places, and the scenes are
+    assigned to the places with the smallest total distance. Returns the group of every scene.
+    """
+    rng = np.random.default_rng(0)
+    size = len(table) // num_groups
+    best_cost, best_groups = np.inf, None
+    for _ in range(restarts):
+        centers = table[rng.choice(len(table), num_groups, replace=False)]
+        for _ in range(100):
+            distance = ((table[:, None] - centers[None]) ** 2).sum(2)
+            places = linear_sum_assignment(np.repeat(distance, size, axis=1))[1]
+            groups = places // size
+            new_centers = np.stack([table[groups == k].mean(0) for k in range(num_groups)])
+            if np.allclose(new_centers, centers):
+                break
+            centers = new_centers
+        cost = ((table - centers[groups]) ** 2).sum()
+        if cost < best_cost:
+            best_cost, best_groups = cost, groups
+    return best_groups
+
+
+class RoutedExperts(nn.Module):
+    """B3: B1 with low-rank experts on the object head, routed by the predicted scene.
+
+    logits = W h + b + sum_k g_k (A_k B_k h + c_k). The gate g_k is the predicted probability of the scenes of group
+    k. The object loss does not train the scene head through the gate. A_k and c_k start at zero, so B3 starts as B1.
+    With groups=None the gate is a softmax layer on the features instead (B3_free).
+    """
+
+    residual = False
+
+    def __init__(self, num_objects, num_scenes, num_experts, groups=None, rank=4, pretrained=True):
+        super().__init__()
+        self.backbone = resnet50(weights=ResNet50_Weights.IMAGENET1K_V2 if pretrained else None)
+        self.backbone.fc = nn.Identity()
+        self.object_head = nn.Linear(2048, num_objects)
+        self.scene_head = nn.Linear(2048, num_scenes)
+        self.prior_table = None
+        self.expert_a = nn.Parameter(torch.zeros(num_experts, num_objects, rank))
+        self.expert_b = nn.Parameter(torch.empty(num_experts, rank, 2048).uniform_(-1, 1) / 2048**0.5)
+        self.expert_bias = nn.Parameter(torch.zeros(num_experts, num_objects))
+        if groups is None:
+            self.gate = nn.Linear(2048, num_experts)
+        else:
+            self.gate = None
+            self.register_buffer("scene_to_group", F.one_hot(torch.tensor(groups), num_experts).float())
+        self.balance_loss = 0.0
+
+    def forward(self, x):
+        features = self.backbone(x)
+        scene_logits = self.scene_head(features)
+        if self.gate is None:
+            gate = scene_logits.softmax(dim=1).detach() @ self.scene_to_group
+        else:
+            gate = self.gate(features).softmax(dim=1)
+            # Shazeer et al. (2017): squared coefficient of variation of the total gate weight of the experts.
+            load = gate.sum(0)
+            self.balance_loss = load.var() / load.mean() ** 2
+        changes = torch.einsum("kor,krd,nd->nko", self.expert_a, self.expert_b, features) + self.expert_bias
+        object_logits = self.object_head(features) + (gate[:, :, None] * changes).sum(1)
+        return object_logits, scene_logits
+
+
 class MultiLabelNet(nn.Module):
     """ResNet-50 with an object head and, optionally, a scene head and a scene prior.
 
     B0: object head only.
     B1: object head + scene head (multi-task).
     B2: B1 + the scene prior added to the object logits.
+    residual (needs a prior table): the scene prior is added with a fixed weight of 1, so the object head only has
+    to learn what the scene does not explain. In training the prior comes from the true scene, at test time from
+    the predicted scene.
+    local: the object head is applied at every position of the last feature map, and the image logit is the average
+    of the mean and the maximum over the positions, so a small object can decide the logit.
     Control runs use the architecture of B0 (B0_long, B0_reg) or B1 (B1_noextra, B1_shuffled), see run_experiment.
     """
 
-    def __init__(self, num_objects, num_scenes=0, prior_table=None, pretrained=True):
+    def __init__(self, num_objects, num_scenes=0, prior_table=None, pretrained=True, residual=False, local=False):
         super().__init__()
+        self.residual = residual
+        self.local = local
         self.backbone = resnet50(weights=ResNet50_Weights.IMAGENET1K_V2 if pretrained else None)
         self.backbone.fc = nn.Identity()
         self.object_head = nn.Linear(2048, num_objects)
         self.scene_head = nn.Linear(2048, num_scenes) if num_scenes > 0 else None
         if prior_table is not None:
             self.register_buffer("prior_table", torch.tensor(prior_table, dtype=torch.float32))
-            self.prior_weight = nn.Parameter(torch.zeros(num_objects))
+            if not residual:
+                self.prior_weight = nn.Parameter(torch.zeros(num_objects))
         else:
             self.prior_table = None
 
-    def forward(self, x):
-        features = self.backbone(x)
-        object_logits = self.object_head(features)
+    def feature_map(self, x):
+        net = self.backbone
+        x = net.maxpool(net.relu(net.bn1(net.conv1(x))))
+        return net.layer4(net.layer3(net.layer2(net.layer1(x))))
+
+    def forward(self, x, true_prior=None):
+        if self.local:
+            positions = self.feature_map(x).flatten(2).transpose(1, 2)  # (images, 49 positions, 2048)
+            features = positions.mean(1)
+            object_logits = (self.object_head(features) + self.object_head(positions).amax(1)) / 2
+        else:
+            features = self.backbone(x)
+            object_logits = self.object_head(features)
         scene_logits = self.scene_head(features) if self.scene_head is not None else None
         if self.prior_table is not None:
             # The scene head is trained only by the scene loss, so its output is detached here.
             scene_probs = scene_logits.softmax(dim=1).detach()
             prior = scene_probs @ self.prior_table
-            object_logits = object_logits + self.prior_weight * torch.logit(prior)
+            if self.residual and true_prior is not None:
+                prior = true_prior
+            weight = 1.0 if self.residual else self.prior_weight
+            object_logits = object_logits + weight * torch.logit(prior)
         return object_logits, scene_logits
 
 
@@ -151,6 +280,17 @@ def build_model(model_name, data, pretrained=True):
         return MultiLabelNet(num_objects, num_scenes, pretrained=pretrained)
     if model_name == "B2":
         return MultiLabelNet(num_objects, num_scenes, scene_object_table(data), pretrained=pretrained)
+    if model_name in ["B3", "B3_shuffled", "B3_free", "B3_K10", "B3_K30"]:
+        num_experts = {"B3_K10": 10, "B3_K30": 30}.get(model_name, 6)
+        groups = group_scenes(scene_object_table(data), num_experts) if model_name != "B3_free" else None
+        if model_name == "B3_shuffled":
+            groups = np.random.default_rng(torch.initial_seed()).permutation(groups)
+        return RoutedExperts(num_objects, num_scenes, num_experts, groups, pretrained=pretrained)
+    if model_name in NEW_RUNS:
+        parts = model_name.split("_")
+        table = scene_object_table(data) if "res" in parts else None
+        return MultiLabelNet(num_objects, num_scenes, table, pretrained, residual="res" in parts,
+                             local="local" in parts)
     raise ValueError(model_name)
 
 
@@ -183,7 +323,51 @@ def compute_metrics(probs, targets, threshold=0.5):
     }
 
 
+def within_scene_auc(probs, targets, scenes):
+    """AUC of every label computed only on pairs of images from the same scene.
+
+    It is the share of (image with the object, image without it) pairs of the same scene in which the image with
+    the object gets the higher score. A predictor that only knows the scene gets 0.5.
+    """
+    same_scene = scenes[:, None] == scenes[None, :]
+    aucs = []
+    for j in range(targets.shape[1]):
+        with_object = np.where(targets[:, j] == 1)[0]
+        without = np.where(targets[:, j] == 0)[0]
+        difference = probs[with_object, j][:, None] - probs[without, j][None, :]
+        pairs = same_scene[np.ix_(with_object, without)]
+        correct = (difference > 0) + 0.5 * (difference == 0)
+        aucs.append(correct[pairs].mean() if pairs.any() else np.nan)
+    return np.array(aucs)
+
+
 # ---------------------------------------------------------------- training
+
+def ranking_loss(logits, targets, scenes, same_scene_only):
+    """Mean of log(1 + exp(z_without - z_with)) over pairs of images that differ in an object."""
+    pairs = (targets[:, None] == 1) & (targets[None, :] == 0)
+    if same_scene_only:
+        pairs = pairs & (scenes[:, None] == scenes[None, :])[:, :, None]
+    pairs = pairs.float()
+    loss = F.softplus(logits[None, :] - logits[:, None])
+    return (loss * pairs).sum() / pairs.sum().clamp(min=1)
+
+
+def mixing_partners(mask, scenes, same_scene):
+    """Mixup partner of every image: labeled images are mixed with labeled ones, scene-only with scene-only.
+
+    With same_scene, labeled images are mixed with labeled images of the same scene.
+    """
+    partners = torch.arange(len(mask))
+    groups = [torch.where(~mask)[0]]
+    if same_scene:
+        groups += [torch.where(mask & (scenes == scene))[0] for scene in scenes[mask].unique()]
+    else:
+        groups.append(torch.where(mask)[0])
+    for group in groups:
+        partners[group] = group[torch.randperm(len(group))]
+    return partners
+
 
 @torch.no_grad()
 def predict(model, data, idx, device, batch_size=64):
@@ -224,6 +408,7 @@ def train_model(model, data, config, use_scene_loss, device):
 
     mixup_alpha = config.get("mixup_alpha", 0)
     smoothing = config.get("label_smoothing", 0)
+    rank_weight = config.get("rank_weight", 0)
 
     history, best_map, best_state = [], -1.0, None
     for epoch in range(1, config["epochs"] + 1):
@@ -231,7 +416,10 @@ def train_model(model, data, config, use_scene_loss, device):
         model.train()
         # Every epoch uses all multi-label training images; scene-only images are resampled each epoch.
         epoch_idx = np.concatenate([train_idx, np.random.choice(extra_idx, num_extra, replace=False)])
-        np.random.shuffle(epoch_idx)
+        if config.get("scene_batches"):
+            epoch_idx = scene_batches(train_idx, epoch_idx[len(train_idx):], data["scenes"], config["batch_size"])
+        else:
+            np.random.shuffle(epoch_idx)
 
         total_object_loss, total_scene_loss, num_batches = 0.0, 0.0, 0
         for start in range(0, len(epoch_idx), config["batch_size"]):
@@ -245,23 +433,38 @@ def train_model(model, data, config, use_scene_loss, device):
             mix, order = 1.0, torch.arange(len(idx), device=device)
             if mixup_alpha > 0:
                 mix = float(np.random.beta(mixup_alpha, mixup_alpha))
-                order = torch.randperm(len(idx)).to(device)
+                if config.get("mixup_partner"):
+                    order = mixing_partners(has_objects[idx], scenes[idx], config["mixup_partner"] == "scene")
+                    order = order.to(device)
+                else:
+                    order = torch.randperm(len(idx)).to(device)
                 x = mix * x + (1 - mix) * x[order]
                 targets = mix * targets + (1 - mix) * targets[order]
                 mask = mask & mask[order]
             # Label smoothing: targets 0 and 1 become eps / 2 and 1 - eps / 2.
             targets = targets * (1 - smoothing) + smoothing / 2
 
-            object_logits, scene_logits = model(x)
+            if model.residual:
+                # The prior of the true scene; a mixed image gets the mixed prior of its two scenes.
+                prior = model.prior_table[batch_scenes]
+                prior = mix * prior + (1 - mix) * prior[order]
+                object_logits, scene_logits = model(x, prior)
+            else:
+                object_logits, scene_logits = model(x)
             object_loss = torch.tensor(0.0, device=device)
             if mask.any():
                 object_loss = F.binary_cross_entropy_with_logits(object_logits[mask], targets[mask])
+                if rank_weight > 0:
+                    object_loss = object_loss + rank_weight * ranking_loss(
+                        object_logits[mask], targets[mask], batch_scenes[mask], config["rank_pairs"] == "scene")
             scene_loss = torch.tensor(0.0, device=device)
             if use_scene_loss:
                 scene_loss = mix * F.cross_entropy(scene_logits, batch_scenes)
                 if mix < 1:
                     scene_loss = scene_loss + (1 - mix) * F.cross_entropy(scene_logits, batch_scenes[order])
             loss = object_loss + config["scene_loss_weight"] * scene_loss
+            if getattr(model, "gate", None) is not None:
+                loss = loss + 0.1 * model.balance_loss
 
             optimizer.zero_grad()
             loss.backward()
@@ -299,6 +502,9 @@ def run_experiment(model_name, seed, data, config, device):
 
     set_seed(seed)
 
+    # Runs on the UC Merced dataset are named like "ucm-B1_labels25" (data comes from prepare_ucm.py).
+    model_name = model_name.removeprefix("ucm-")
+
     # Reduced-label runs are named like "B1_labels25": B1 trained with 25% of the object labels.
     model_name, _, label_percent = model_name.partition("_labels")
     train_data = reduce_labels(data, int(label_percent) / 100) if label_percent else data
@@ -321,6 +527,17 @@ def run_experiment(model_name, seed, data, config, device):
         train_data = {**train_data, "scenes": scenes}
         print(f"scene labels unchanged after shuffling: {(scenes[used] == data['scenes'][used]).mean():.1%}")
 
+    # Extensions of B1, see NEW_RUNS.
+    if model_name in NEW_RUNS:
+        parts = model_name.split("_")
+        if "mix" in parts or "scenemix" in parts:
+            config = {**config, "mixup_alpha": 0.2, "label_smoothing": 0.1,
+                      "mixup_partner": "scene" if "scenemix" in parts else "any"}
+        if "rank" in parts or "rankall" in parts:
+            config = {**config, "rank_weight": 0.5, "rank_pairs": "scene" if "rank" in parts else "all"}
+        if {"rank", "rankall", "group", "scenemix"} & set(parts):
+            config = {**config, "scene_batches": True}
+
     # The model is built from train_data, so the scene prior of B2 only uses the labeled training images.
     model = build_model(model_name, train_data, pretrained=config["pretrained"]).to(device)
     history = train_model(model, train_data, config, use_scene_loss=not model_name.startswith("B0"),
@@ -331,13 +548,17 @@ def run_experiment(model_name, seed, data, config, device):
     metrics = compute_metrics(object_probs, data["objects"][test_idx])
     if scene_probs is not None:
         metrics["scene_accuracy"] = float((scene_probs.argmax(1) == data["scenes"][test_idx]).mean())
-    if model.prior_table is not None:
+    if model.prior_table is not None and not model.residual:
         metrics["prior_weight"] = model.prior_weight.detach().cpu().tolist()
 
     np.save(RESULTS_DIR / f"{run_name}_test_object_probs.npy", object_probs)
     if scene_probs is not None:
         np.save(RESULTS_DIR / f"{run_name}_test_scene_probs.npy", scene_probs)
-    torch.save(model.state_dict(), CHECKPOINT_DIR / f"{run_name}.pt")
+    if label_percent:
+        dev_probs, _ = predict(model, data, hidden_label_indices(data, train_data), device)
+        np.save(RESULTS_DIR / f"{run_name}_dev_object_probs.npy", dev_probs)
+    if seed in config.get("checkpoint_seeds", [seed]):
+        torch.save(model.state_dict(), CHECKPOINT_DIR / f"{run_name}.pt")
     with open(RESULTS_DIR / f"{run_name}.json", "w") as f:
         json.dump({"model": run_name.rsplit("_seed", 1)[0], "seed": seed, "config": config,
                    "test_metrics": metrics, "history": history}, f, indent=2)

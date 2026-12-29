@@ -12,6 +12,7 @@ dependencies:
       - scikit-learn
       - matplotlib
       - pillow
+      - opencv-python-headless
       - tqdm
       - datasets
       - huggingface_hub

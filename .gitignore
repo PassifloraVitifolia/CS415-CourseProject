@@ -8,3 +8,10 @@ __pycache__/
 
 # macOS
 .DS_Store
+
+# local notes
+Claude outputs/
+
+# run queue
+logs/
+queue.txt

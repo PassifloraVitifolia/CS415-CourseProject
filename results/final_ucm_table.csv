@@ -1,0 +1,6 @@
+,seeds,mAP,within-scene AUC
+ucm-B0_labels25,3,95.19 ± 0.35,77.44 ± 1.16
+ucm-B0_reg_labels25,3,96.23 ± 0.19,79.13 ± 0.32
+ucm-B1_labels25,3,96.62 ± 0.14,80.51 ± 1.27
+ucm-B1_res_labels25,3,96.94 ± 0.32,80.14 ± 1.01
+ucm-B1_mix_labels25,3,96.71 ± 0.49,78.70 ± 1.95

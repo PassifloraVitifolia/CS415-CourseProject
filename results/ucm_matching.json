@@ -1,0 +1,7 @@
+{
+  "multilabel_images": 2100,
+  "distinct_matches": 2099,
+  "largest_match_distance": 0.0625,
+  "smallest_second_best_distance": 0.0,
+  "largest_pixel_difference": 0.0
+}
