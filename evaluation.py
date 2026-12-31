@@ -10,6 +10,12 @@ import pandas as pd
 from aidml import RESULTS_DIR
 
 
+def group_ends(sorted_scores):
+    """For every position of a sorted list, the last position with the same score."""
+    ends = np.where(np.append(sorted_scores[1:] != sorted_scores[:-1], True))[0]
+    return ends[np.searchsorted(ends, np.arange(len(sorted_scores)))]
+
+
 class Evaluator:
     """Metrics on a fixed set of images. The AUC uses the labels in used, or, if it is not given,
     the labels with at least min_pairs same-scene pairs."""
@@ -33,6 +39,7 @@ class Evaluator:
                 np.add.at(counts, rng.choice(members, len(members)), 1)
 
     def mean_ap(self, probs, counts=None):
+        """Images with the same score enter the precision together, as in scikit-learn."""
         counts = np.ones(len(probs)) if counts is None else counts
         values = []
         for j in range(probs.shape[1]):
@@ -40,6 +47,7 @@ class Evaluator:
             hits = counts[order] * self.targets[order, j]
             if hits.sum() > 0:
                 precision = np.cumsum(hits) / np.maximum(np.cumsum(counts[order]), 1e-9)
+                precision = precision[group_ends(probs[order, j])]
                 values.append((precision * hits).sum() / hits.sum())
         return 100 * np.mean(values)
 
@@ -69,6 +77,7 @@ class Evaluator:
                 counts = self.draws[:, order]
                 hits = counts * self.targets[order, j]
                 precision = np.cumsum(hits, axis=1) / np.maximum(np.cumsum(counts, axis=1), 1e-9)
+                precision = precision[:, group_ends(probs[order, j])]
                 total = hits.sum(1)
                 precisions.append(np.where(total > 0, (precision * hits).sum(1) / np.maximum(total, 1e-9), np.nan))
             for j in self.used:

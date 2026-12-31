@@ -1,0 +1,388 @@
+\documentclass[conference, a4paper]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{bm}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+\DeclareGraphicsExtensions{.pdf,.png,.jpg}
+
+\definecolor{cbzero}{HTML}{2A78D6}
+\definecolor{cbone}{HTML}{EB6834}
+\definecolor{cbours}{HTML}{1BAF7A}
+
+\begin{document}
+\bstctlcite{ctl:etal}
+
+\title{Can Scene Labels Replace Object Labels in\\Multi-Label Aerial Image Classification?}
+
+\author{
+\IEEEauthorblockN{Yağız Çetin, Öykü Demirel, Erkan Ulaş Tepe, Bilge Kağan Yılmaz}
+\IEEEauthorblockA{Group 10, CS415 Deep Learning, Sabanci University, Istanbul, Turkey\\
+\{yagiz.cetin, oyku.demirel, ulas.tepe, bilge.yilmaz\}@sabanciuniv.edu}
+}
+
+\maketitle
+
+\begin{abstract}
+Multi-label aerial image classification predicts which objects appear in an aerial image. Object labels are expensive, whereas a scene label such as \textit{river} is cheap: all 10,000 images of the AID dataset have a scene label, but only 3,000 have object labels. This report studies how far scene labels can replace object labels. A simple method, SceneRes, adds the usual object frequencies of the scene to the object scores, so that the network only learns what the scene does not explain. With 25\% of the object labels, it raises the mean average precision (mAP) of a ResNet-50 from 85.68 to 89.34, close to the 89.91 reached with all object labels. However, the mAP mostly compares images of different scenes. When only images of the same scene are compared, the model with few labels stays 6.2 points behind. On AID, this gap is reduced by more object labels, a higher resolution or a stronger backbone, but not by scene labels. The results indicate that scene labels can replace object labels for the typical objects of a scene, but not for telling its images apart.
+\end{abstract}
+
+\begin{IEEEkeywords}
+multi-label classification, aerial images
+\end{IEEEkeywords}
+
+% ===========================================================================
+\section{Introduction}
+
+Most work on aerial images assigns one scene label, such as \textit{river} or \textit{airport}, to each image~\cite{xia2017aid}. An image, however, usually contains many objects, and two images of the same scene can differ: one river image may show only water and trees, another also buildings and cars. Multi-label classification predicts which objects of a fixed vocabulary appear in the image, e.g.~for searching large image archives~\cite{chaudhuri2018multilabel}.
+
+The task is difficult because objects vary in size and labels are imbalanced. Above all, object labels are scarce: every object of the vocabulary must be checked in every image, so only 3,000 of the 10,000 images of the Aerial Image Dataset (AID) have them~\cite{hua2020relation}. A scene label needs only one decision per image, and all 10,000 images have one. The scene also says much about the objects: a port very likely contains ships. How far can scene labels replace object labels?
+
+Existing methods use the scene as an auxiliary task or as a prior~\cite{zhu2020dual,song2024hybrid}, but no study was found that measures how many object labels this saves. The scene is also a shortcut~\cite{geirhos2020shortcut}: predicting the usual objects of each scene can give a high mean average precision (mAP).
+
+\begin{figure*}[t]
+\begin{center}
+\begin{tikzpicture}[font=\footnotesize, >={Stealth[length=4.5pt]},
+  box/.style={draw, rounded corners=1.5pt, align=center, minimum height=8.5mm, inner sep=3pt},
+  op/.style={draw, circle, inner sep=1pt}]
+\node[inner sep=0] (x) at (0,0) {\includegraphics[width=19mm]{resort_71}};
+\node[below=0.5mm of x] {image $x$};
+\node[box, fill=black!5] (bb) at (2.35,0) {ResNet-50\\$\phi$};
+\node[box, draw=cbone, fill=cbone!8] (sc) at (4.95,0.95) {scene head\\$V\mathbf{h}+\mathbf{c}$};
+\node[box, draw=cbzero, fill=cbzero!8] (obj) at (4.95,-0.95) {object head\\$W\mathbf{h}+\mathbf{b}$};
+\node[box, draw=cbone, fill=cbone!8, minimum height=6.5mm] (p) at (6.95,0.95) {$\hat{\mathbf{p}}$};
+\node[box, draw=cbours, fill=cbours!8] (prior) at (9.05,0.95) {scene prior\\$\mathrm{logit}(\Pi^{\top}\hat{\mathbf{p}})$};
+\node[box, dashed, draw=cbours, minimum height=5.5mm] (true) at (9.75,2.05) {training: row $\Pi_s$ of the true scene $s$};
+\node[op] (plus) at (9.05,-0.95) {$+$};
+\node[box] (out) at (10.7,-0.95) {$\sigma$\\objects};
+\node[text=cbone] (ls) at (6.95,1.95) {$\mathcal{L}_{\mathrm{scene}}$};
+\node (lo) at (10.7,0.15) {$\mathcal{L}_{\mathrm{obj}}$};
+\draw[->] (x) -- (bb);
+\draw (bb) -- node[above] {$\mathbf{h}$} (3.55,0);
+\draw[->] (3.55,0) |- (sc);
+\draw[->] (3.55,0) |- (obj);
+\draw[->, cbone] (sc) -- (p);
+\draw[->, cbone, dotted, thick] (p) -- (ls);
+\draw[->, cbours, thick] (p) -- node[above, text=black] {test} (prior);
+\draw[->, cbours, dashed] (true.south -| prior) -- (prior);
+\draw[->, cbours, thick] (prior) -- (plus);
+\draw[->, cbzero, thick] (obj) -- node[above, text=black] {residual} (plus);
+\draw[->] (plus) -- (out);
+\draw[->, dotted, thick] (out) -- (lo);
+\node[anchor=west, inner sep=0] at (12.0,0.55) {%
+\setlength{\tabcolsep}{2.2pt}%
+\begin{tabular}{@{}lrrrl@{}}
+\multicolumn{5}{@{}l}{Example: predicted scene \textit{resort}} \\
+\toprule
+object & prior & resid.\ & $\sigma$ & label \\
+\midrule
+buildings & $+2.8$ & $+5.0$ & 1.00 & yes \\
+ship & $-1.3$ & $+1.8$ & 0.62 & yes \\
+sea & $-0.6$ & $-2.5$ & 0.04 & no \\
+\bottomrule
+\end{tabular}};
+\end{tikzpicture}
+\end{center}
+\caption{SceneRes. The scene head predicts the scene $\hat{\mathbf{p}}$, the table $\Pi$ turns it into the usual object frequencies, and the object head only learns the residual. Images without object labels train only the scene head. Right: scores for the shown test image (one seed, 25\% of the labels).}
+\label{fig:method}
+\end{figure*}
+
+The proposal of the project stated four hypotheses: scene labels improve object recognition (H1); changing the classifier per scene is better than a scene prior (H2); real scene labels are a better router for expert classifiers than no labels (H3); and with scene labels, half of the object labels are enough to match a model trained with all of them (H4). Contributions:
+\begin{itemize}
+\item \textit{SceneRes}, a simple method in which the object classifier learns only the residual that the scene does not explain;
+\item \textit{within-scene AUC}, an area under the receiver operating characteristic curve (AUC) that compares only images of the same scene, so that knowing the scene is not enough;
+\item a controlled study with 235 training runs, which indicates that H4 holds for the mAP but not within a scene.
+\end{itemize}
+
+% ===========================================================================
+\section{Related Work}
+\label{sec:related}
+
+\textit{Multi-label aerial images.} The common benchmarks add object labels to existing scene datasets~\cite{chaudhuri2018multilabel,hua2020relation}. Most methods model how labels depend on each other, with relation networks~\cite{hua2020relation} or label graphs~\cite{zhang2024mlhkg}. They use co-occurring objects well, but need object labels for every training image. Semi-supervised methods such as SSL-MAE~\cite{stoimchev2025sslmae} also learn from unlabeled images, but ignore their scene labels.
+
+\textit{Scene information for objects.} In remote sensing, the scene has been used as a second supervised branch~\cite{zhu2020dual}, for calibrating the object scores~\cite{song2024hybrid}, and in relations between scenes and objects~\cite{zhang2024mlhkg}. These methods improve the usual metrics, but no use of images that have only a scene label was found in them, nor a test of whether the gain comes from recognizing objects or only the scene. Relying on context is a known risk, because objects outside their usual context are missed~\cite{singh2020context}.
+
+\textit{Learning from cheap labels.} An auxiliary task can improve a shared representation~\cite{caruana1997multitask}, and coarse categories can support the learning of fine ones~\cite{ristin2015categories}. Training a model on top of a fixed simple predictor, as in SceneRes, is known from logit adjustment~\cite{menon2021logit} and from removing dataset biases~\cite{clark2019easy}. There the simple predictor is dropped at test time; here it is kept, because the scene is useful.
+
+\textit{Metrics.} In click prediction, the AUC is averaged over users, so that only items shown to the same user are compared~\cite{zhou2018din}. In mammography, a model reached a higher AUC on two merged datasets than on each of them, since it had learned to recognize the dataset~\cite{tsue2023mammography}. No study was found that makes this distinction for scenes in aerial images. The approach below uses images that have only a scene label and measures what is gained within a scene.
+
+% ===========================================================================
+\section{Proposed Approach}
+\label{sec:method}
+
+Fig.~\ref{fig:method} gives an overview. A shared network predicts the scene and the objects. The scene gives a first guess of the objects, which the object classifier corrects with what is visible in the image.
+
+
+\subsection{Baseline and auxiliary scene head (B0, B1)}
+Let $x$ be an image, $C$ the number of objects and $S$ the number of scenes. A network $\phi$ maps the image to a vector of $D$ features $\mathbf{h} = \phi(x) \in \mathbb{R}^{D}$. The baseline B0 has only an object head with weights $W \in \mathbb{R}^{C \times D}$ and bias $\mathbf{b} \in \mathbb{R}^{C}$. Its scores are $\mathbf{z} = W\mathbf{h} + \mathbf{b}$ and its object probabilities $\sigma(\mathbf{z})$ with the sigmoid function $\sigma$. The loss is the binary cross-entropy $\mathcal{L}_{\mathrm{obj}}$.
+
+B1 adds a scene head with $V \in \mathbb{R}^{S \times D}$ and $\mathbf{c} \in \mathbb{R}^{S}$, which gives the scene probabilities $\hat{\mathbf{p}} = \mathrm{softmax}(V\mathbf{h} + \mathbf{c}) \in [0,1]^{S}$. The loss is
+\begin{equation}
+\mathcal{L} = \mathcal{L}_{\mathrm{obj}} + \lambda \, \mathcal{L}_{\mathrm{scene}},
+\label{eq:loss}
+\end{equation}
+where $\mathcal{L}_{\mathrm{scene}}$ is the cross-entropy of the scene label and $\lambda \in \mathbb{R}$ a weight. Images that have only a scene label (\textit{scene-only} images) contribute only to $\mathcal{L}_{\mathrm{scene}}$.
+
+\subsection{SceneRes: learning only what the scene does not explain}
+\label{sec:sceneres}
+In B1 the object head must still learn from few object labels that, for example, airports usually have pavement. This can simply be counted. Let $\Pi \in (0,1)^{S \times C}$ be the table of object frequencies per scene, $\Pi_{s,o} = P(o \mid s)$, counted on the training images that have object labels, with add-one smoothing. The scores of SceneRes are
+\begin{equation}
+\mathbf{z} = W\mathbf{h} + \mathbf{b} + \mathrm{logit}(\mathbf{q}), \quad
+\mathbf{q} =
+\begin{cases}
+\Pi_{s} & \text{in training,} \\
+\Pi^{\top}\hat{\mathbf{p}} & \text{at test time,}
+\end{cases}
+\label{eq:sceneres}
+\end{equation}
+where $\Pi_s \in (0,1)^{C}$ is the row of the true scene $s$ and $\mathrm{logit}(q) = \log(q/(1-q))$ is applied to every element. If the object head gives zero, the prediction is exactly the frequency of the object in that scene. The object head therefore has to learn only the \textit{residual}, i.e.~why this image differs from the usual image of its scene. The true scene is used in training so that the residual does not have to correct errors of the scene head. Test scene labels are never used.
+
+\subsection{Other ways to use the scene (B2, B3)}
+\textit{B2} adds the prior with a learned weight: $\mathbf{z} = W\mathbf{h} + \mathbf{b} + \mathbf{w} \odot \mathrm{logit}(\Pi^{\top}\hat{\mathbf{p}})$, where $\mathbf{w} \in \mathbb{R}^{C}$ starts at zero and $\odot$ is the element-wise product. This is close to the calibration in~\cite{song2024hybrid}. \textit{B3} is a scene-routed mixture of experts, in which the scene changes the classifier itself, similar to~\cite{yan2015hdcnn}:
+\begin{equation}
+\mathbf{z} = W\mathbf{h} + \mathbf{b} + \sum_{k=1}^{K} g_k \left( A_k B_k \mathbf{h} + \mathbf{d}_k \right), \quad
+g_k = \sum_{s \in \mathcal{G}_k} \hat{p}_s .
+\label{eq:b3}
+\end{equation}
+The scenes are divided into $K$ groups $\mathcal{G}_k$ of equal size with similar rows of $\Pi$. Each group has an expert with $A_k \in \mathbb{R}^{C \times r}$, $B_k \in \mathbb{R}^{r \times D}$, $\mathbf{d}_k \in \mathbb{R}^{C}$ and a small rank $r$. The gate $g_k \in [0,1]$ is the predicted probability of the group. The gradient of the object loss is stopped at $\hat{\mathbf{p}}$.
+
+\subsection{Within-scene AUC}
+\label{sec:auc}
+The average precision depends on how images with an object are ranked against images without it. Most of these pairs come from different scenes, e.g.~a port and a desert, and knowing the scene is enough to rank them. The within-scene AUC uses only pairs from the same scene. Let $y_{i,o} \in \{0,1\}$ be the label and $z_{i,o}$ the score of object $o$ in test image $i$, let $s_i$ be the scene of the image, and let $\mathcal{P}_o = \{(i,j) : s_i = s_j,\ y_{i,o} = 1,\ y_{j,o} = 0\}$. Then
+\begin{equation}
+\mathrm{AUC}_o = \frac{1}{|\mathcal{P}_o|} \sum_{(i,j) \in \mathcal{P}_o} \mathbf{1}\left[ z_{i,o} > z_{j,o} \right],
+\label{eq:auc}
+\end{equation}
+where $\mathbf{1}[\cdot]$ is 1 if the condition holds and 0 otherwise; ties count one half. The metric is the mean over the objects. A model that knows only the scene gives all images of a scene the same score and gets 50\%. An example is shown in Fig.~\ref{fig:pair}.
+
+\begin{figure}[t]
+\begin{center}
+\begin{tikzpicture}[font=\footnotesize]
+\node[inner sep=0] (a) at (0,0) {\includegraphics[width=24mm]{river_5}};
+\node[inner sep=0] (b) at (2.6,0) {\includegraphics[width=24mm]{river_85}};
+\draw[yellow, very thick] ($(a.south west)+(0.52,0.60)$) circle (2.7mm);
+\node[anchor=west, inner sep=0] at (3.98,0) {%
+\setlength{\tabcolsep}{2pt}%
+\begin{tabular}{@{}lcc@{}}
+\multicolumn{3}{@{}l}{$P(\textit{buildings})$} \\
+\toprule
+ & left & right \\
+\midrule
+B0, all & 0.95 & 0.12 \\
+SceneRes, 25\% & 0.36 & 0.56 \\
+\bottomrule
+\end{tabular}};
+\end{tikzpicture}
+\end{center}
+\caption{A pair used by the within-scene AUC: two test images of the scene \textit{river}. Only the left one contains buildings (circle). B0 trained with all object labels ranks the pair correctly, SceneRes with 25\% does not.}
+\label{fig:pair}
+\end{figure}
+
+% ===========================================================================
+\section{Results and Discussion}
+\label{sec:results}
+
+\subsection{Datasets and experimental setup}
+\textit{Datasets.} AID has 10,000 images of $600 \times 600$ pixels in 30 scenes~\cite{xia2017aid}. The multi-label release has object labels for 3,000 of them~\cite{hua2020relation}, but no scene labels, so its images were matched to AID by their thumbnails; all matches are unambiguous. One object that appears in only two images was removed, which leaves 16 objects, from \textit{airplane} (99 images) to \textit{trees} (2,406). The images were split inside every scene into 2,160 training, 240 validation and 600 test images; the other 7,000 are scene-only images. UC~Merced has 2,100 images of $256 \times 256$ pixels, 21 scenes and 17 objects~\cite{chaudhuri2018multilabel}, and was split in the same way (1,512, 168 and 420).
+
+\textit{Overlapping images.} Near-duplicates in training and test sets make results too optimistic~\cite{barz2020duplicates}. The progress report checked only for copies of whole images. A new check with matched image keypoints found 34 AID and 17 UC~Merced test images that partly show the same ground as a training image. Without them, 566 and 403 test images remain, so some numbers differ from the progress report.
+
+\textit{Training.} Images were resized to $224 \times 224$ or $448 \times 448$ pixels, rotated by multiples of 90 degrees and flipped. A ResNet-50 pretrained on ImageNet~\cite{he2016resnet} was trained for 20 epochs with AdamW~\cite{loshchilov2019adamw}, batch size 32, a learning rate of $10^{-4}$ ($10^{-3}$ for the heads), weight decay $10^{-4}$, a cosine schedule and $\lambda = 1$. These values were not tuned. Every epoch uses all images with object labels and, except for B0, the same number of random scene-only images. The epoch with the best validation mAP was kept. If only a share of the object labels is used, it is the same share in every scene, and the other training images become scene-only images. B3 uses $K = 6$ and $r = 4$. Table~\ref{tab:main} was computed on an RTX~5070 GPU (mixed precision), the controls on an Apple M2, and DINOv2 on a T4 GPU.\footnote{\raggedright Code: \url{https://github.com/PassifloraVitifolia/CS415-CourseProject}}
+
+\textit{Evaluation.} Every model in the tables was trained with three seeds. Differences are given with 95\% bootstrap intervals~\cite{efron1993bootstrap}, for which the test images are drawn again 1,000 times inside every scene. A difference is called \textit{clear} if its interval excludes zero. The within-scene AUC uses only objects with at least 30 same-scene pairs, which are 14 on AID (without \textit{airplane} and \textit{tanks}) and 9 on UC~Merced. Published results are not listed, because they use other splits and label sets.
+
+\begin{table}[t]
+\caption{AID test results on the RTX 5070 (\%, mean $\pm$ standard deviation of three seeds) for different shares of the object labels. 448: 448-pixel input, else 224. Bold: best value.}
+\label{tab:main}
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Model & 10\% & 25\% & 50\% & 100\% \\
+\midrule
+\multicolumn{5}{@{}l}{\textit{mAP}} \\
+B0 & 79.17\,{\scriptsize$\pm$0.40} & 85.68\,{\scriptsize$\pm$0.06} & 88.80\,{\scriptsize$\pm$0.22} & 89.91\,{\scriptsize$\pm$0.11} \\
+B1 & 85.64\,{\scriptsize$\pm$0.23} & 88.43\,{\scriptsize$\pm$0.04} & 89.65\,{\scriptsize$\pm$0.13} & 90.69\,{\scriptsize$\pm$0.38} \\
+SceneRes & 87.31\,{\scriptsize$\pm$0.23} & 89.34\,{\scriptsize$\pm$0.03} & 90.37\,{\scriptsize$\pm$0.30} & 90.87\,{\scriptsize$\pm$0.13} \\
+B0, 448 & 79.83\,{\scriptsize$\pm$0.35} & 87.05\,{\scriptsize$\pm$0.28} & 90.29\,{\scriptsize$\pm$0.06} & 91.10\,{\scriptsize$\pm$0.12} \\
+B1, 448 & 85.92\,{\scriptsize$\pm$0.38} & 89.67\,{\scriptsize$\pm$0.27} & 90.70\,{\scriptsize$\pm$0.82} & 91.52\,{\scriptsize$\pm$0.56} \\
+SceneRes, 448 & \textbf{88.78}\,{\scriptsize$\pm$0.39} & \textbf{90.72}\,{\scriptsize$\pm$0.02} & \textbf{91.48}\,{\scriptsize$\pm$0.48} & \textbf{92.46}\,{\scriptsize$\pm$0.19} \\
+\midrule
+\multicolumn{5}{@{}l}{\textit{Within-scene AUC}} \\
+B0 & 69.02\,{\scriptsize$\pm$0.61} & 71.32\,{\scriptsize$\pm$0.57} & 73.90\,{\scriptsize$\pm$0.73} & 77.67\,{\scriptsize$\pm$0.31} \\
+B1 & 68.36\,{\scriptsize$\pm$0.64} & 71.84\,{\scriptsize$\pm$0.18} & 73.92\,{\scriptsize$\pm$0.68} & 77.58\,{\scriptsize$\pm$1.18} \\
+SceneRes & 67.77\,{\scriptsize$\pm$0.91} & 71.50\,{\scriptsize$\pm$0.71} & 74.09\,{\scriptsize$\pm$0.55} & 77.19\,{\scriptsize$\pm$0.44} \\
+B0, 448 & 69.12\,{\scriptsize$\pm$0.08} & 74.23\,{\scriptsize$\pm$0.80} & 78.01\,{\scriptsize$\pm$0.46} & 81.15\,{\scriptsize$\pm$0.26} \\
+B1, 448 & \textbf{70.61}\,{\scriptsize$\pm$0.48} & \textbf{75.63}\,{\scriptsize$\pm$0.48} & 77.88\,{\scriptsize$\pm$1.42} & 81.45\,{\scriptsize$\pm$1.04} \\
+SceneRes, 448 & 70.21\,{\scriptsize$\pm$0.99} & 74.74\,{\scriptsize$\pm$0.37} & \textbf{78.05}\,{\scriptsize$\pm$1.14} & \textbf{81.90}\,{\scriptsize$\pm$1.00} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{table}
+
+\begin{figure*}[t]
+\begin{center}
+\includegraphics[width=\textwidth]{label_curve}
+\end{center}
+\caption{(a), (b) Results on AID for different shares of the object labels (mean and standard deviation of three seeds). (c) Gain over B0 with 25\% of the object labels for five changes, with 95\% intervals. Scene labels (top two rows) raise only the mAP clearly, the other changes raise both.}
+\label{fig:curve}
+\end{figure*}
+
+\subsection{How many object labels do scene labels save?}
+Table~\ref{tab:main} and Fig.~\ref{fig:curve}(a) show the mAP, and Table~\ref{tab:gain} the differences. Scene labels help most when object labels are few: B1 gains 6.48 points over B0 with 10\% of the labels, but only 0.78 with all of them, where the interval includes zero (Apple M2: 0.95 $[0.19, 1.65]$). H1 is thus supported for few labels, but the gain is small with all labels. SceneRes adds a further clear gain over B1 with 10\%, 25\% and 50\% of the labels. The M2 runs agree (1.66, 0.88 and 0.65 points, and $-0.08$ with all labels). At 448 pixels the gain is clear at every label share (2.86, 1.05, 0.77 and 0.94 points).
+
+With 25\% of the object labels, SceneRes is only 0.57 points below B0 with all labels, and with 50\% it is 0.46 points above; neither difference is clear. In terms of mAP, H4, which was stated for B3, is supported for SceneRes: half of the object labels are enough, and a quarter comes close.
+
+\begin{table}[t]
+\caption{Differences on AID (points, RTX 5070) with 95\% intervals, 224 pixels. Bold: interval excludes zero. Last block: SceneRes with fewer labels against B0 with all labels.}
+\label{tab:gain}
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Labels & mAP & Within-scene AUC \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{B1 $-$ B0}} \\
+10\% & $\mathbf{+6.48}$ [$4.98$, $7.64$] & $-0.66$ [$-3.30$, $2.06$] \\
+25\% & $\mathbf{+2.75}$ [$1.73$, $3.79$] & $+0.53$ [$-1.93$, $2.91$] \\
+50\% & $\mathbf{+0.85}$ [$0.02$, $1.63$] & $+0.02$ [$-2.06$, $1.94$] \\
+100\% & $+0.78$ [$-0.06$, $1.59$] & $-0.09$ [$-1.84$, $1.57$] \\
+\multicolumn{3}{@{}l}{\textit{SceneRes $-$ B1}} \\
+10\% & $\mathbf{+1.67}$ [$1.09$, $2.20$] & $-0.59$ [$-2.14$, $1.02$] \\
+25\% & $\mathbf{+0.91}$ [$0.49$, $1.29$] & $-0.35$ [$-1.82$, $1.30$] \\
+50\% & $\mathbf{+0.73}$ [$0.27$, $1.28$] & $+0.17$ [$-1.18$, $1.54$] \\
+100\% & $+0.18$ [$-0.28$, $0.65$] & $-0.39$ [$-1.72$, $0.78$] \\
+\multicolumn{3}{@{}l}{\textit{SceneRes $-$ B0 with all labels}} \\
+10\% & $\mathbf{-2.60}$ [$-4.20$, $-0.93$] & $\mathbf{-9.90}$ [$-12.78$, $-6.94$] \\
+25\% & $-0.57$ [$-1.55$, $0.45$] & $\mathbf{-6.17}$ [$-8.52$, $-3.70$] \\
+50\% & $+0.46$ [$-0.49$, $1.48$] & $\mathbf{-3.58}$ [$-5.91$, $-1.35$] \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{table}
+
+\subsection{What the mAP does not show}
+The within-scene AUC gives a different picture. In Fig.~\ref{fig:curve}(b) the models with and without scene labels lie almost on the same line, and no gain of B1 or SceneRes is clear at any label share. SceneRes stays 6.17 points behind the B0 with all labels when it has 25\% of the labels and 3.58 points when it has 50\%, although the mAP is about the same. This comparison was not planned: it was noticed on the M2 runs and then repeated on the RTX~5070, at 448 pixels ($-6.41$ and $-3.10$) and on UC~Merced, with a similar outcome.
+
+Two facts explain why the mAP hides this gap. First, only 1.1\% of the 632,192 pairs of a test image with an object and one without it come from the same scene, so the mAP is dominated by pairs that the scene alone can often rank. Second, a table lookup that gives every test image the frequencies $\Pi_s$ of its true scene, without looking at the image, already reaches 87.00 mAP, but by definition a within-scene AUC of 50. An object label \textit{contradicts} the scene if the object is present but usually absent there, or the other way round. On the 523 contradicting labels, B0 with all labels is right in 47.7\% of the cases and SceneRes with 25\% of the labels in only 35.2\%; on the 8,533 other labels both are right in more than 97\%. SceneRes also has a cost: with all labels it is 4.3 points $[1.7, 7.1]$ worse than B0 on the contradicting labels.
+
+Fig.~\ref{fig:curve}(c) compares five ways to improve B0 with 25\% of the labels. Only a higher resolution, a stronger backbone and four times more object labels clearly raise the within-scene AUC, by 2.9, 9.1 and 6.3 points. H4 thus fails within a scene.
+
+\subsection{Controls and the choice of the scene model}
+Table~\ref{tab:control} tests other explanations. Training B0 twice as long (B0\_long) or with mixup~\cite{zhang2018mixup} and label smoothing~\cite{szegedy2016rethinking} (B0\_reg) does not clearly change its mAP, but with all labels both raise the within-scene AUC ($+1.20$ $[0.13, 2.34]$ and $+1.91$ $[0.43, 3.72]$). With 25\% of the labels, B1 without scene-only images (B1\_noextra) already gains 1.38 points $[0.53, 2.16]$, and the scene-only images add 1.07 $[0.23, 1.94]$. With shuffled scene labels and all object labels, B1 loses 2.51 points $[1.56, 3.44]$. The gain thus comes from the scene labels and not from longer training, regularization or more images.
+
+The learned prior (B2) adds little to B1. The experts (B3) are better than B2 with 25\% of the labels ($+0.42$ $[0.02, 0.81]$) but not with all labels ($-0.23$ $[-0.57, 0.10]$), and random scene groups (B3\_shuffled) work as well as groups of similar scenes. The gain thus does not come from the scene groups, and H2 is not supported. With 25\% of the labels, SceneRes is clearly better than B2 ($+0.83$ $[0.36, 1.28]$) but not than B3 ($+0.41$ $[-0.05, 0.81]$). H3 was not tested directly, because a router without scene labels was not trained. Pseudo-labels, four times more scene-only images, distillation from a 448-pixel model and scene pretraining do not differ clearly from B1 with 25\% of the labels ($-0.32$ to $+0.58$).
+
+The extensions of B1 were compared without the test set, on the 1,620 training images whose object labels are hidden in the 25\% setting. The rule fixed in advance ranked them by within-scene AUC. B1\_mixup (mixup and label smoothing) came first, but its gain was not clear ($+2.28$ $[-0.25, 4.86]$) and was not confirmed on the test set. SceneRes was chosen after seeing these results, because it had the largest gain in mAP ($+0.73$ $[0.47, 0.99]$). Combining the two did not help.
+
+\begin{table}[t]
+\caption{Controls, second backbone and second dataset (\%, three seeds). WS: within-scene AUC. Bold: best value per block.}
+\label{tab:control}
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+& \multicolumn{2}{c}{25\% of the labels} & \multicolumn{2}{c}{All labels} \\
+Model & mAP & WS & mAP & WS \\
+\midrule
+\multicolumn{5}{@{}l}{\textit{AID, ResNet-50 (Apple M2)}} \\
+B0 & 85.86\,{\scriptsize$\pm$0.37} & 71.88\,{\scriptsize$\pm$1.24} & 89.72\,{\scriptsize$\pm$0.49} & 77.15\,{\scriptsize$\pm$0.38} \\
+B0\_long & 85.98\,{\scriptsize$\pm$0.64} & 72.15\,{\scriptsize$\pm$0.56} & 89.67\,{\scriptsize$\pm$0.11} & 78.35\,{\scriptsize$\pm$0.78} \\
+B0\_reg & 85.60\,{\scriptsize$\pm$0.21} & \textbf{72.45}\,{\scriptsize$\pm$0.34} & 89.89\,{\scriptsize$\pm$0.33} & \textbf{79.06}\,{\scriptsize$\pm$1.11} \\
+B1\_noextra & 87.23\,{\scriptsize$\pm$0.31} & 70.72\,{\scriptsize$\pm$0.61} & 90.48\,{\scriptsize$\pm$0.21} & 77.05\,{\scriptsize$\pm$0.47} \\
+B1 & 88.31\,{\scriptsize$\pm$0.13} & 71.47\,{\scriptsize$\pm$0.61} & 90.66\,{\scriptsize$\pm$0.09} & 77.34\,{\scriptsize$\pm$0.44} \\
+B2 & 88.36\,{\scriptsize$\pm$0.18} & 71.59\,{\scriptsize$\pm$0.20} & \textbf{90.99}\,{\scriptsize$\pm$0.28} & 77.79\,{\scriptsize$\pm$0.61} \\
+B3 & 88.78\,{\scriptsize$\pm$0.49} & 71.16\,{\scriptsize$\pm$0.59} & 90.76\,{\scriptsize$\pm$0.14} & 77.18\,{\scriptsize$\pm$0.14} \\
+B3\_shuffled & 89.04\,{\scriptsize$\pm$0.23} & 71.91\,{\scriptsize$\pm$0.32} & 90.79\,{\scriptsize$\pm$0.30} & 77.22\,{\scriptsize$\pm$0.21} \\
+SceneRes & \textbf{89.19}\,{\scriptsize$\pm$0.18} & 70.71\,{\scriptsize$\pm$0.58} & 90.58\,{\scriptsize$\pm$0.63} & 76.40\,{\scriptsize$\pm$1.16} \\
+B1\_mixup & 87.66\,{\scriptsize$\pm$0.65} & 72.37\,{\scriptsize$\pm$0.54} & 90.96\,{\scriptsize$\pm$0.07} & 76.78\,{\scriptsize$\pm$0.67} \\
+\midrule
+\multicolumn{5}{@{}l}{\textit{AID, DINOv2 ViT-S/14 (T4)}} \\
+B0 & 87.82\,{\scriptsize$\pm$0.51} & \textbf{80.44}\,{\scriptsize$\pm$1.50} & 91.30\,{\scriptsize$\pm$0.98} & \textbf{84.85}\,{\scriptsize$\pm$1.22} \\
+B1 & \textbf{89.29}\,{\scriptsize$\pm$0.31} & 77.64\,{\scriptsize$\pm$0.58} & \textbf{91.66}\,{\scriptsize$\pm$0.26} & 81.88\,{\scriptsize$\pm$0.27} \\
+\midrule
+\multicolumn{5}{@{}l}{\textit{UC Merced, ResNet-50 (Apple M2)}} \\
+B0 & 95.19\,{\scriptsize$\pm$0.35} & 77.44\,{\scriptsize$\pm$1.16} & \textbf{98.11}\,{\scriptsize$\pm$0.07} & \textbf{88.38}\,{\scriptsize$\pm$0.10} \\
+B1 & 96.62\,{\scriptsize$\pm$0.14} & \textbf{80.51}\,{\scriptsize$\pm$1.27} & -- & -- \\
+SceneRes & \textbf{96.94}\,{\scriptsize$\pm$0.32} & 80.14\,{\scriptsize$\pm$1.01} & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{table}
+
+\subsection{Other backbone and second dataset}
+\textit{DINOv2.} The ResNet-50 was replaced by a vision transformer (ViT-S/14) with DINOv2 weights~\cite{oquab2024dinov2} and a learning rate of $10^{-5}$, chosen for B0 on the validation set. With 25\% of the labels, B1 again raises the mAP ($+1.47$ $[0.36, 2.60]$), but lowers the within-scene AUC ($-2.81$ $[-5.07, -0.30]$), perhaps because the scene task pulls the features of a scene together. With the same labels, B0 with DINOv2 has a lower mAP than SceneRes with a ResNet-50 (87.82 against 89.34), but a much higher within-scene AUC (80.44 against 71.50). The two metrics rank them in opposite order.
+
+\textit{UC Merced.} With 25\% of the labels, B1 and SceneRes improve the mAP here as well, by 1.43 $[0.95, 1.96]$ and 1.75 $[1.11, 2.38]$ points. The gap of SceneRes to B0 with all labels is again small in mAP ($-1.18$ $[-1.87, -0.55]$) and large within a scene ($-8.25$ $[-11.80, -4.56]$). In contrast to AID, B1 also gains within a scene ($+3.07$ $[0.60, 6.07]$; $+1.63$ $[0.19, 3.13]$ without \textit{water}, which has only 32 pairs). Scene labels can thus help, but do not close the gap.
+
+\subsection{Successful and unsuccessful examples}
+\begin{figure}[t]
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{1.5pt}
+\begin{tabular}{@{}cccc@{}}
+\includegraphics[width=0.24\columnwidth]{port_96} &
+\includegraphics[width=0.24\columnwidth]{resort_71} &
+\includegraphics[width=0.24\columnwidth]{storagetanks_99} &
+\includegraphics[width=0.24\columnwidth]{desert_42} \\
+(a) \textit{port} & (b) \textit{resort} & (c) \textit{storage tanks} & (d) \textit{desert}
+\end{tabular}
+
+\vspace{3pt}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+Image & Object & Present & B0, 25\% & SceneRes, 25\% & B0, all \\
+\midrule
+(a) & sea & yes & 0.03 & 0.77 & 0.96 \\
+ & ship & yes & 0.31 & 0.93 & 0.97 \\
+(b) & ship & yes & 0.21 & 0.67 & 0.64 \\
+ & dock & yes & 0.21 & 0.60 & 0.49 \\
+(c) & buildings & no & 1.00 & 0.98 & 1.00 \\
+(d) & pavement & yes & 0.00 & 0.01 & 0.92 \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{Predicted probabilities (mean of three seeds, 224 pixels; threshold 0.5). SceneRes succeeds in (a), (b) and fails in (c), (d).}
+\label{fig:examples}
+\end{figure}
+
+Fig.~\ref{fig:examples} shows two successes and two failures. In (a), SceneRes finds the sea and the ships of a port, which B0 with 25\% of the labels misses. In (b), it finds ships and docks although they are unusual for a resort. In (c), buildings are predicted between storage tanks although there are none; every training image of this scene has buildings. B0 makes the same error, so the shortcut comes from the data and not only from the scene head. In (d), only B0 with all labels finds the road.
+
+\textit{Limitations.} Each dataset has one split, and the intervals do not cover the training randomness. Validation images always keep their labels, and weaker overlaps with training images may remain. SceneRes was not tested with DINOv2, and using the true scene in training was not tested separately.
+
+% ===========================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+SceneRes adds the object frequencies of the predicted scene to the object scores and learns only the residual. In terms of mAP, it comes close to a baseline with all object labels when it has 25\% of them, and matches it with 50\%. The within-scene AUC shows the limit of this result: images of the same scene are not told apart as well, and on AID more object labels, a higher resolution or a stronger backbone improve this, but not scene labels. Scene labels are thus a good choice for the typical content of an image, but not for unusual objects, and the mAP should be reported with a within-scene metric.
+
+Future work could collect object labels for images that contradict their scene, and combine SceneRes with DINOv2.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\clearpage
+\appendices
+\section{Contributions of the Members}
+\textit{Yağız Çetin and Öykü Demirel} worked on the following parts together: matching of the two AID releases and preparation of the data; the code repository; training of B0, B1, B2 and the control runs; implementation and training of B3, SceneRes and the other extensions of B1; the within-scene AUC; the search for overlapping images; the UC~Merced experiments; the statistical analysis and the figures.
+
+\textit{Erkan Ulaş Tepe} wrote the review of related work for the progress report and ran the experiments on the RTX~5070: the label curves of Table~\ref{tab:main} with B0, B1 and SceneRes, the models with $448 \times 448$ pixels, and the runs with pseudo-labels, distillation, more scene-only images and scene pretraining.
+
+\textit{Bilge Kağan Yılmaz} wrote the plan of B3 for the progress report (number of experts, routing, controls and decision rule), ran the DINOv2 experiments including the search for the learning rate, and reviewed the most confident errors of B1 on the test set.
+
+\textit{All members} contributed to the literature search, to the proposal and to the presentation.
+
+\end{document}
